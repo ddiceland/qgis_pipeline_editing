@@ -187,6 +187,7 @@ class GdbWriter:
         if not self.driver_names:
             raise RuntimeError(gdb_write_unavailable_message())
         self._created = False
+        self._written_layers = set()
         parent = os.path.dirname(self.output_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -195,7 +196,8 @@ class GdbWriter:
         elif os.path.isfile(self.output_path):
             os.remove(self.output_path)
 
-    def write_feature_class(self, table_name, kind, field_defs, mapped_rows, geom_wkts):
+    def write_feature_class(self, table_name, kind, field_defs, mapped_rows, geom_wkts,
+                             append=False):
         name = ident_name(table_name)
         if not name:
             raise ValueError("GDB 要素类名称不能为空")
@@ -237,10 +239,11 @@ class GdbWriter:
         if features:
             provider.addFeatures(features)
         layer.updateExtents()
-        self._flush_layer(layer, name)
+        self._flush_layer(layer, name, append=append)
+        self._written_layers.add(name)
         return len(features)
 
-    def _flush_layer(self, layer, layer_name):
+    def _flush_layer(self, layer, layer_name, append=False):
         last_error = ""
         for driver in self.driver_names:
             options = QgsVectorFileWriter.SaveVectorOptions()
@@ -256,7 +259,14 @@ class GdbWriter:
             options.includeZ = True
             if driver == "GPKG":
                 options.layerOptions = ["FID=OBJECTID", "GEOMETRY_NAME=Shape"]
-            if self._created:
+            if append:
+                append_action = getattr(
+                    QgsVectorFileWriter, "AppendToLayerNoNewFields", None
+                )
+                if append_action is None:
+                    raise RuntimeError("当前 QGIS 无法向已有图层追加要素")
+                options.actionOnExistingFile = append_action
+            elif self._created:
                 options.actionOnExistingFile = QgsVectorFileWriter.CreateOrOverwriteLayer
             else:
                 options.actionOnExistingFile = QgsVectorFileWriter.CreateOrOverwriteFile

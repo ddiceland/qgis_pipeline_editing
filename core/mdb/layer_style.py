@@ -5,6 +5,7 @@ from qgis.core import (
     QgsCategorizedSymbolRenderer,
     QgsDrawSourceEffect,
     QgsEffectStack,
+    QgsFillSymbol,
     QgsInnerShadowEffect,
     QgsLineSymbol,
     QgsMarkerSymbol,
@@ -147,6 +148,22 @@ def apply_txt_coord_layer_style(layer):
 
     layer.setLabeling(QgsVectorLayerSimpleLabeling(label_settings))
     layer.setLabelsEnabled(True)
+    layer.triggerRepaint()
+
+
+TXT_PARCEL_OUTLINE_MM = 0.7
+
+
+def apply_txt_parcel_layer_style(layer):
+    """TXT 地块面图层：半透明填充 + 橙色轮廓。"""
+    symbol = QgsFillSymbol.createSimple({
+        "color": "255,176,32,70",
+        "style": "solid",
+        "outline_color": "210,90,0",
+        "outline_width": str(TXT_PARCEL_OUTLINE_MM),
+        "outline_style": "solid",
+    })
+    layer.setRenderer(QgsSingleSymbolRenderer(symbol.clone()))
     layer.triggerRepaint()
 
 

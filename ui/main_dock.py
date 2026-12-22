@@ -53,6 +53,12 @@ from ..core.txt_coord import (
     write_txt_coord_file,
     _remove_txt_layers_for_path,
 )
+from ..core.txt_parcel import (
+    load_txt_parcel_layer,
+    parse_txt_parcel_file,
+    write_txt_parcel_file,
+    _remove_txt_parcel_layers_for_path,
+)
 from .config_dialog import ConfigDialog
 
 
@@ -198,6 +204,12 @@ TXT_JOINT_PAIRS = {
     TXT_COL_Z2: TXT_COL_Z1,
 }
 
+PARCEL_COL_SEQ = 0
+PARCEL_COL_NO = 1
+PARCEL_COL_X = 2
+PARCEL_COL_Y = 3
+PARCEL_COORD_COLS = (PARCEL_COL_X, PARCEL_COL_Y)
+
 
 class PipelineEditingDock(QDockWidget):
     def __init__(self, iface, parent=None):
@@ -224,6 +236,13 @@ class PipelineEditingDock(QDockWidget):
         self.txt_swap_xy = True
         self._txt_table_loading = False
 
+        self.parcel_path = None
+        self.parcel_encoding = "utf-8"
+        self.parcel_has_point_no = True
+        self.parcel_layer = None
+        self.parcel_swap_xy = True
+        self._parcel_table_loading = False
+
         root = QWidget()
         layout = QVBoxLayout(root)
 
@@ -238,8 +257,9 @@ class PipelineEditingDock(QDockWidget):
         self.tabs.addTab(self._build_total_db_page(), "总数据库")
         self.tabs.addTab(self._build_mdb_page(), "MDB数据库")
         self.tabs.addTab(self._build_txt_page(), "TXT管线")
-        self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
-        layout.addWidget(self.tabs, 0)
+        self.tabs.addTab(self._build_parcel_page(), "TXT地块")
+        self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self.tabs, 1)
 
         layout.addWidget(_section_separator())
         layout.addWidget(QLabel("日志："))
@@ -293,8 +313,32 @@ class PipelineEditingDock(QDockWidget):
         if hint_h > 0:
             root.setMinimumHeight(hint_h)
 
+    def _page_height_except_table(self, page, table):
+        other = 0
+        page_layout = page.layout() if page is not None else None
+        if page_layout is None:
+            return other
+        margins = page_layout.contentsMargins()
+        other += margins.top() + margins.bottom()
+        spacing = page_layout.spacing()
+        counted = 0
+        for i in range(page_layout.count()):
+            item = page_layout.itemAt(i)
+            widget = item.widget()
+            if widget is table:
+                continue
+            if widget is not None:
+                other += widget.sizeHint().height()
+                counted += 1
+            elif item.layout() is not None:
+                other += item.layout().sizeHint().height()
+                counted += 1
+        if counted:
+            other += spacing * counted
+        return other
+
     def _match_txt_table_to_mdb_height(self):
-        """让 TXT 页整体高度与 MDB 页一致，日志高度三个页签统一。"""
+        """TXT 管线表格与 MDB 页同高；TXT 地块表格以此为下限，并随页签增高。"""
         if not hasattr(self, "txt_table") or not hasattr(self, "tabs"):
             return
         mdb_page = self.tabs.widget(1)
@@ -302,32 +346,22 @@ class PipelineEditingDock(QDockWidget):
         if mdb_page is None or txt_page is None:
             return
         mdb_h = mdb_page.sizeHint().height()
-        other = 0
-        txt_layout = txt_page.layout()
-        if txt_layout is not None:
-            margins = txt_layout.contentsMargins()
-            other += margins.top() + margins.bottom()
-            spacing = txt_layout.spacing()
-            counted = 0
-            for i in range(txt_layout.count()):
-                item = txt_layout.itemAt(i)
-                widget = item.widget()
-                if widget is self.txt_table:
-                    continue
-                if widget is not None:
-                    other += widget.sizeHint().height()
-                    counted += 1
-                elif item.layout() is not None:
-                    other += item.layout().sizeHint().height()
-                    counted += 1
-            if counted:
-                other += spacing * counted
-        target = mdb_h - other
+        target = mdb_h - self._page_height_except_table(txt_page, self.txt_table)
         if target < 140:
             target = 140
         self.txt_table.setMinimumHeight(target)
         self.txt_table.setMaximumHeight(target)
         self.txt_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        if hasattr(self, "parcel_table"):
+            parcel_page = self.tabs.widget(3)
+            parcel_target = mdb_h - self._page_height_except_table(
+                parcel_page, self.parcel_table
+            )
+            if parcel_target < 140:
+                parcel_target = 140
+            self.parcel_table.setMinimumHeight(parcel_target)
+            self.parcel_table.setMaximumHeight(16777215)
+            self.parcel_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.tabs.updateGeometry()
         self._sync_scroll_content_height()
 
@@ -885,9 +919,19 @@ class PipelineEditingDock(QDockWidget):
             self._build_convert_format_group(), 1, Qt.AlignTop
         )
         layout.addLayout(convert_opts_row)
+        convert_btn_row = QHBoxLayout()
         self.convert_btn = QPushButton("结构转换")
         self.convert_btn.clicked.connect(self._on_structure_convert)
-        layout.addWidget(self.convert_btn)
+        self.convert_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        convert_btn_row.addWidget(self.convert_btn, 1)
+        self.merge_btn = QPushButton("数据合并")
+        self.merge_btn.setToolTip(
+            "把多个与目标结构相同的 MDB 合并成一个成果库，并写入 _mdb_name"
+        )
+        self.merge_btn.clicked.connect(self._on_mdb_merge)
+        self.merge_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        convert_btn_row.addWidget(self.merge_btn, 1)
+        layout.addLayout(convert_btn_row)
         layout.setAlignment(Qt.AlignTop)
         return page
 
@@ -979,6 +1023,7 @@ class PipelineEditingDock(QDockWidget):
         super(PipelineEditingDock, self).resizeEvent(event)
         self._refresh_mdb_status_label()
         self._refresh_txt_status_label()
+        self._refresh_parcel_status_label()
 
     def _mdb_status_path_width(self):
         label = self.mdb_status_label
@@ -1406,6 +1451,423 @@ class PipelineEditingDock(QDockWidget):
             % (
                 pipeline_display_name(pipe_code),
                 seg_count,
+                layer.name(),
+                "交换 X/Y" if swap_xy else "不交换 X/Y",
+            ),
+        )
+
+    # ------------------------------------------------------------------ #
+    # TXT地块
+    # ------------------------------------------------------------------ #
+    def _build_parcel_page(self):
+        page = QWidget()
+        page.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout = QVBoxLayout(page)
+
+        self.parcel_status_label = QLabel("状态：未打开")
+        self.parcel_status_label.setWordWrap(False)
+        self.parcel_status_label.setMinimumWidth(0)
+        self.parcel_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(self.parcel_status_label)
+
+        open_row = QHBoxLayout()
+        self.parcel_open_btn = QPushButton("打开txt文件")
+        self.parcel_open_btn.clicked.connect(self._on_parcel_open)
+        open_row.addWidget(self.parcel_open_btn)
+        self.parcel_close_btn = QPushButton("关闭")
+        self.parcel_close_btn.setEnabled(False)
+        self.parcel_close_btn.setToolTip("关闭当前打开的 TXT 地块文件")
+        self.parcel_close_btn.clicked.connect(self._on_parcel_close)
+        open_row.addWidget(self.parcel_close_btn)
+        open_row.addStretch()
+        layout.addLayout(open_row)
+
+        layout.addWidget(_section_separator())
+
+        self.parcel_title_label = QLabel("坐标点")
+        layout.addWidget(self.parcel_title_label)
+
+        load_row = QHBoxLayout()
+        self.parcel_load_btn = QPushButton("加载")
+        self.parcel_load_btn.setEnabled(False)
+        self.parcel_load_btn.setToolTip("按测绘坐标加载：交换 X/Y 后绘制")
+        self.parcel_load_btn.clicked.connect(lambda: self._on_parcel_load(True))
+        load_row.addWidget(self.parcel_load_btn)
+        self.parcel_load_noswap_btn = QPushButton("加载(不交换XY)")
+        self.parcel_load_noswap_btn.setEnabled(False)
+        self.parcel_load_noswap_btn.setToolTip("按数学坐标加载：X/Y 原样绘制")
+        self.parcel_load_noswap_btn.clicked.connect(lambda: self._on_parcel_load(False))
+        load_row.addWidget(self.parcel_load_noswap_btn)
+        load_row.addStretch()
+        layout.addLayout(load_row)
+
+        self.parcel_table = QTableWidget(0, 4)
+        self.parcel_table.setHorizontalHeaderLabels(["序号", "点号", "X", "Y"])
+        self.parcel_table.verticalHeader().setVisible(False)
+        self.parcel_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.parcel_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.parcel_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.parcel_table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        header = self.parcel_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(48)
+        for col in range(4):
+            header.setSectionResizeMode(col, QHeaderView.Interactive)
+        self.parcel_table.setColumnWidth(PARCEL_COL_SEQ, 60)
+        self.parcel_table.setColumnWidth(PARCEL_COL_NO, 80)
+        self.parcel_table.setColumnWidth(PARCEL_COL_X, 120)
+        self.parcel_table.setColumnWidth(PARCEL_COL_Y, 120)
+        self.parcel_table.itemChanged.connect(self._on_parcel_table_item_changed)
+        self.parcel_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.parcel_table.setMinimumHeight(140)
+        layout.addWidget(self.parcel_table, 1)
+
+        action_row = QHBoxLayout()
+        self.parcel_add_btn = QPushButton("新增")
+        self.parcel_add_btn.clicked.connect(self._on_parcel_add_row)
+        action_row.addWidget(self.parcel_add_btn)
+        self.parcel_del_btn = QPushButton("删除")
+        self.parcel_del_btn.clicked.connect(self._on_parcel_delete_row)
+        action_row.addWidget(self.parcel_del_btn)
+        self.parcel_save_btn = QPushButton("保存")
+        self.parcel_save_btn.clicked.connect(self._on_parcel_save)
+        action_row.addWidget(self.parcel_save_btn)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+        self._set_parcel_actions_enabled(False)
+        return page
+
+    def _parcel_status_path_width(self):
+        label = self.parcel_status_label
+        width = label.contentsRect().width()
+        if width <= 20:
+            parent = label.parentWidget()
+            if parent is not None:
+                layout = parent.layout()
+                margins = layout.contentsMargins() if layout is not None else None
+                width = parent.contentsRect().width()
+                if margins is not None:
+                    width -= margins.left() + margins.right()
+        if width <= 20:
+            width = max(self.contentsRect().width() - 24, 40)
+        return max(int(width), 40)
+
+    def _refresh_parcel_status_label(self):
+        if not hasattr(self, "parcel_status_label"):
+            return
+        if not self.parcel_path:
+            self.parcel_status_label.setText("状态：未打开")
+            self.parcel_status_label.setToolTip("")
+            return
+        prefix = "状态：已打开  "
+        metrics = self.parcel_status_label.fontMetrics()
+        avail = self._parcel_status_path_width() - metrics.width(prefix)
+        elided = metrics.elidedText(self.parcel_path, Qt.ElideMiddle, max(avail, 40))
+        self.parcel_status_label.setText(prefix + elided)
+        self.parcel_status_label.setToolTip(self.parcel_path)
+
+    def _set_parcel_actions_enabled(self, enabled):
+        if not hasattr(self, "parcel_load_btn"):
+            return
+        self.parcel_load_btn.setEnabled(enabled)
+        self.parcel_load_noswap_btn.setEnabled(enabled)
+        self.parcel_add_btn.setEnabled(enabled)
+        self.parcel_del_btn.setEnabled(enabled)
+        self.parcel_save_btn.setEnabled(enabled)
+        self.parcel_table.setEnabled(enabled)
+        self.parcel_close_btn.setEnabled(enabled)
+
+    def _parcel_readonly_item(self, text):
+        item = QTableWidgetItem("" if text is None else str(text))
+        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        return item
+
+    def _parcel_edit_item(self, text):
+        return QTableWidgetItem("" if text is None else str(text))
+
+    def _parcel_cell_text(self, row, col):
+        item = self.parcel_table.item(row, col)
+        if item is None:
+            return ""
+        return (item.text() or "").strip()
+
+    def _parcel_set_title(self):
+        count = self.parcel_table.rowCount()
+        self.parcel_title_label.setText("坐标点：%s 个" % count)
+
+    def _parcel_renumber_rows(self):
+        self._parcel_table_loading = True
+        try:
+            for row in range(self.parcel_table.rowCount()):
+                self.parcel_table.setItem(
+                    row, PARCEL_COL_SEQ, self._parcel_readonly_item(row + 1)
+                )
+        finally:
+            self._parcel_table_loading = False
+        self._parcel_set_title()
+
+    def _fill_parcel_table(self, points):
+        self._parcel_table_loading = True
+        try:
+            self.parcel_table.setRowCount(0)
+            for index, point in enumerate(points or [], start=1):
+                row = self.parcel_table.rowCount()
+                self.parcel_table.insertRow(row)
+                no = point.get("点号")
+                if no is None or str(no).strip() == "":
+                    no = index
+                self.parcel_table.setItem(
+                    row, PARCEL_COL_SEQ, self._parcel_readonly_item(index)
+                )
+                self.parcel_table.setItem(
+                    row, PARCEL_COL_NO, self._parcel_edit_item(no)
+                )
+                self.parcel_table.setItem(
+                    row, PARCEL_COL_X, self._parcel_edit_item(point.get("X"))
+                )
+                self.parcel_table.setItem(
+                    row, PARCEL_COL_Y, self._parcel_edit_item(point.get("Y"))
+                )
+        finally:
+            self._parcel_table_loading = False
+        self._parcel_set_title()
+
+    def _parcel_parse_coord_cell(self, row, col, label):
+        text = self._parcel_cell_text(row, col)
+        if not text:
+            return 0.0
+        try:
+            return float(text)
+        except ValueError:
+            raise ValueError("第 %s 行的 %s 不是有效数字" % (row + 1, label))
+
+    def _parcel_points_from_table(self):
+        points = []
+        for row in range(self.parcel_table.rowCount()):
+            points.append({
+                "点号": self._parcel_cell_text(row, PARCEL_COL_NO) or str(row + 1),
+                "X": self._parcel_parse_coord_cell(row, PARCEL_COL_X, "X"),
+                "Y": self._parcel_parse_coord_cell(row, PARCEL_COL_Y, "Y"),
+            })
+        return points
+
+    def _on_parcel_table_item_changed(self, item):
+        if self._parcel_table_loading or item is None:
+            return
+        if item.column() not in PARCEL_COORD_COLS:
+            return
+        text = (item.text() or "").strip()
+        if not text:
+            return
+        try:
+            float(text)
+        except ValueError:
+            QMessageBox.warning(self, "提示", "坐标必须是数字")
+            self._parcel_table_loading = True
+            item.setText("0")
+            self._parcel_table_loading = False
+
+    def _parcel_next_point_no(self):
+        max_n = None
+        for row in range(self.parcel_table.rowCount()):
+            text = self._parcel_cell_text(row, PARCEL_COL_NO)
+            try:
+                num = int(text)
+            except (TypeError, ValueError):
+                continue
+            if max_n is None or num > max_n:
+                max_n = num
+        if max_n is None:
+            return ""
+        return str(max_n + 1)
+
+    def _parcel_layer_loaded(self):
+        if not self.parcel_path:
+            return False
+        abs_path = os.path.abspath(self.parcel_path)
+        for layer in QgsProject.instance().mapLayers().values():
+            stored = layer.customProperty("txt_parcel/source_path")
+            if stored and os.path.abspath(str(stored)) == abs_path:
+                return True
+        return False
+
+    def _render_parcel_layer(self, points, zoom=True, swap_xy=None):
+        if swap_xy is None:
+            swap_xy = bool(getattr(self, "parcel_swap_xy", True))
+        else:
+            swap_xy = bool(swap_xy)
+        self.parcel_swap_xy = swap_xy
+        layer, count = load_txt_parcel_layer(
+            self.parcel_path,
+            points=points,
+            log=self._log,
+            swap_xy=swap_xy,
+        )
+        self.parcel_layer = layer
+        if zoom:
+            self.iface.mapCanvas().setExtent(layer.extent())
+        self.iface.mapCanvas().refresh()
+        return layer, count
+
+    def _on_parcel_open(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 TXT 地块文件", "", "文本文件 (*.txt);;所有文件 (*.*)"
+        )
+        if not path:
+            return
+        try:
+            parsed = parse_txt_parcel_file(path)
+        except Exception as exc:
+            self._log("打开 TXT 地块失败：%s" % exc, new_group=True)
+            QMessageBox.critical(self, "打开失败", str(exc))
+            return
+        self.parcel_path = path
+        self.parcel_encoding = parsed.get("encoding") or "utf-8"
+        self.parcel_has_point_no = bool(parsed.get("has_point_no"))
+        self._refresh_parcel_status_label()
+        self._fill_parcel_table(parsed.get("points") or [])
+        self._set_parcel_actions_enabled(True)
+        self._log("已打开 TXT 地块：%s" % path, new_group=True)
+        self._log("坐标点：%s" % len(parsed.get("points") or []))
+
+    def _on_parcel_close(self):
+        if not self.parcel_path:
+            return
+        path = self.parcel_path
+        layer = self.parcel_layer
+        _remove_txt_parcel_layers_for_path(path)
+        if layer is not None:
+            try:
+                QgsProject.instance().removeMapLayer(layer.id())
+            except Exception:
+                pass
+        self.parcel_layer = None
+        self.parcel_path = None
+        self.parcel_encoding = "utf-8"
+        self.parcel_has_point_no = True
+        self._fill_parcel_table([])
+        self.parcel_title_label.setText("坐标点")
+        self._set_parcel_actions_enabled(False)
+        self._refresh_parcel_status_label()
+        self.iface.mapCanvas().refresh()
+        self._log("已关闭 TXT 地块：%s" % path, new_group=True)
+
+    def _on_parcel_add_row(self):
+        if not self.parcel_path:
+            QMessageBox.warning(self, "提示", "请先打开 TXT 文件")
+            return
+        self._parcel_table_loading = True
+        try:
+            row = self.parcel_table.rowCount()
+            next_no = self._parcel_next_point_no()
+            self.parcel_table.insertRow(row)
+            self.parcel_table.setItem(
+                row, PARCEL_COL_SEQ, self._parcel_readonly_item(row + 1)
+            )
+            self.parcel_table.setItem(row, PARCEL_COL_NO, self._parcel_edit_item(next_no))
+            self.parcel_table.setItem(row, PARCEL_COL_X, self._parcel_edit_item("0"))
+            self.parcel_table.setItem(row, PARCEL_COL_Y, self._parcel_edit_item("0"))
+        finally:
+            self._parcel_table_loading = False
+        self._parcel_renumber_rows()
+        self.parcel_table.selectRow(self.parcel_table.rowCount() - 1)
+        self._log("已新增第 %s 行" % self.parcel_table.rowCount(), new_group=True)
+
+    def _on_parcel_delete_row(self):
+        if not self.parcel_path:
+            QMessageBox.warning(self, "提示", "请先打开 TXT 文件")
+            return
+        row = self.parcel_table.currentRow()
+        if row < 0:
+            QMessageBox.warning(self, "提示", "请先选择要删除的行")
+            return
+        self.parcel_table.removeRow(row)
+        self._parcel_renumber_rows()
+        self._log("已删除第 %s 行" % (row + 1), new_group=True)
+
+    def _on_parcel_save(self):
+        if not self.parcel_path:
+            QMessageBox.warning(self, "提示", "请先打开 TXT 文件")
+            return
+        try:
+            points = self._parcel_points_from_table()
+            write_txt_parcel_file(
+                self.parcel_path,
+                points,
+                encoding=self.parcel_encoding,
+                has_point_no=self.parcel_has_point_no,
+            )
+            self._fill_parcel_table(points)
+        except Exception as exc:
+            self._log("TXT 地块保存失败：%s" % exc, new_group=True)
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+        self._log(
+            "已修改保存：%s（%s 个点）" % (self.parcel_path, len(points)),
+            new_group=True,
+        )
+        if self._parcel_layer_loaded():
+            try:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                self._render_parcel_layer(points, zoom=False)
+            except Exception as exc:
+                QApplication.restoreOverrideCursor()
+                self._log("TXT 地块已保存，但图层刷新失败：%s" % exc)
+                QMessageBox.critical(
+                    self, "保存失败", "文件已保存，但图层刷新失败：%s" % exc
+                )
+                return
+            QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "保存完成", "已修改保存。")
+
+    def _on_parcel_load(self, swap_xy=True):
+        if not self.parcel_path:
+            QMessageBox.warning(self, "提示", "请先打开 TXT 文件")
+            return
+        swap_xy = bool(swap_xy)
+        try:
+            parsed = parse_txt_parcel_file(self.parcel_path)
+        except Exception as exc:
+            self._log("TXT 地块加载失败：%s" % exc, new_group=True)
+            QMessageBox.critical(self, "加载失败", str(exc))
+            return
+        points = parsed.get("points") or []
+        if len(points) < 3:
+            self._log("TXT 地块加载失败：至少需要 3 个坐标点", new_group=True)
+            QMessageBox.warning(self, "提示", "至少需要 3 个坐标点才能加载为地块范围面")
+            return
+        self.parcel_encoding = parsed.get("encoding") or self.parcel_encoding
+        self.parcel_has_point_no = bool(parsed.get("has_point_no"))
+        self._fill_parcel_table(points)
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            self._log(
+                "正在加载 TXT 地块（%s）…"
+                % ("交换 X/Y" if swap_xy else "不交换 X/Y"),
+                new_group=True,
+            )
+            layer, count = self._render_parcel_layer(
+                points, zoom=True, swap_xy=swap_xy
+            )
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._log("TXT 地块加载失败：%s" % exc)
+            QMessageBox.critical(self, "加载失败", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        self._log(
+            "TXT 地块加载完成：点数 %s，图层 %s（%s）"
+            % (
+                count,
+                layer.name(),
+                "交换 X/Y" if swap_xy else "不交换 X/Y",
+            )
+        )
+        QMessageBox.information(
+            self, "加载完成",
+            "坐标点：%s\n图层：%s\n坐标约定：%s"
+            % (
+                count,
                 layer.name(),
                 "交换 X/Y" if swap_xy else "不交换 X/Y",
             ),
@@ -1956,6 +2418,96 @@ class PipelineEditingDock(QDockWidget):
             if line:
                 self._log(line)
         QMessageBox.information(self, "结构转换", "\n".join(lines))
+
+    def _on_mdb_merge(self):
+        target_btn = self.convert_target_group.checkedButton()
+        if target_btn is None:
+            QMessageBox.warning(self, "提示", "请先勾选目标结构")
+            return
+        if (
+            getattr(self, "convert_mdb_radio", None) is None
+            or self.convert_format_group.checkedButton() is None
+        ):
+            QMessageBox.warning(self, "提示", "请先勾选目标格式")
+            return
+        fmt = "gdb" if self.convert_gdb_radio.isChecked() else "mdb"
+        target_id = target_btn.property("structure_key")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择要合并的 MDB 库", "",
+            "Access 数据库 (*.mdb *.accdb);;所有文件 (*.*)",
+        )
+        if not paths:
+            return
+        from ..core.mdb.mdb_merge import merge_mdb_files, merge_result_filename
+        default_name = merge_result_filename(fmt)
+        if fmt == "gdb":
+            out_path, _flt = QFileDialog.getSaveFileName(
+                self, "保存合并成果", default_name, "File Geodatabase (*.gdb)"
+            )
+        else:
+            out_path, _flt = QFileDialog.getSaveFileName(
+                self, "保存合并成果", default_name, "Access 数据库 (*.mdb)"
+            )
+        if not out_path:
+            return
+        root, ext = os.path.splitext(out_path)
+        if fmt == "gdb" and ext.lower() != ".gdb":
+            out_path = root + ".gdb"
+        elif fmt == "mdb" and ext.lower() not in (".mdb", ".accdb"):
+            out_path = root + ".mdb"
+        out_name = os.path.basename(out_path)
+        if os.path.isdir(out_path):
+            answer = QMessageBox.question(
+                self, "提示",
+                "已有同名成果「%s」，继续将覆盖。是否覆盖？" % out_name,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        progress = ExportProgressDialog(len(paths), self, verb="合并")
+        try:
+            self._log(
+                "开始数据合并：%s 个库 → %s（%s）" % (len(paths), out_name, fmt),
+                new_group=True,
+            )
+            stats = merge_mdb_files(
+                paths, os.path.dirname(out_path), target_id, self.shared_config,
+                output_format=fmt, swap_xy=True, log=self._log,
+                progress_dialog=progress, output_path=out_path,
+            )
+        except Exception as exc:
+            progress.finish_and_close()
+            self._log("数据合并失败：%s" % exc)
+            QMessageBox.critical(self, "数据合并失败", str(exc))
+            return
+        progress.finish_and_close()
+        success = stats.get("success") or []
+        failed = stats.get("failed") or []
+        pending = stats.get("pending") or []
+        lines = [
+            "选择：%s 个库" % stats.get("selected", len(paths)),
+            "成功合并：%s 个" % len(success),
+            "失败：%s 个" % len(failed),
+        ]
+        if stats.get("out_path"):
+            lines.append("成果：%s" % stats.get("out_path"))
+        elif not success:
+            lines.append("没有成功合并的库，未保留成果文件。")
+        if failed:
+            lines.append("")
+            lines.append("失败原因：")
+            for item in failed[:30]:
+                lines.append("%s：%s" % (item.get("name") or "", item.get("reason") or ""))
+            if len(failed) > 30:
+                lines.append("…其余 %s 个未列出" % (len(failed) - 30))
+        if pending:
+            lines.append("")
+            lines.append("未处理：%s 个（已停止）" % len(pending))
+        for line in lines:
+            if line:
+                self._log(line)
+        QMessageBox.information(self, "数据合并", "\n".join(lines))
 
     # ------------------------------------------------------------------ #
     def _on_config(self):
